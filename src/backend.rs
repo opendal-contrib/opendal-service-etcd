@@ -144,10 +144,6 @@ impl Builder for EtcdBuilder {
 
         let endpoints: Vec<String> = endpoints.split(',').map(|s| s.to_string()).collect();
 
-        for endpoint in &endpoints {
-            validate_http_endpoint(endpoint)?;
-        }
-
         let mut options = ConnectOptions::new();
 
         if self.config.cert_path.is_some() != self.config.key_path.is_some() {
@@ -190,12 +186,7 @@ impl Builder for EtcdBuilder {
                 .as_str(),
         );
 
-        let core = EtcdCore::new(
-            endpoints,
-            options,
-            &root,
-            self.config.max_decoding_message_size,
-        );
+        let core = EtcdCore::new(endpoints, options, self.config.max_decoding_message_size);
         Ok(EtcdBackend::new(core, &root))
     }
 }
@@ -204,6 +195,43 @@ impl EtcdBuilder {
     fn load_pem(&self, path: &str) -> Result<String> {
         std::fs::read_to_string(path)
             .map_err(|err| Error::new(ErrorKind::Unexpected, "invalid file path").set_source(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_client_identity_is_rejected() {
+        for ca_path in [None, Some("ca.pem")] {
+            for (cert_path, key_path) in
+                [(Some("client.pem"), None), (None, Some("client-key.pem"))]
+            {
+                let config = EtcdConfig {
+                    ca_path: ca_path.map(str::to_owned),
+                    cert_path: cert_path.map(str::to_owned),
+                    key_path: key_path.map(str::to_owned),
+                    ..Default::default()
+                };
+                let err = Operator::from_config(config).expect_err(
+                    "incomplete client identity must fail before reading certificate files",
+                );
+                assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+            }
+        }
+    }
+
+    #[test]
+    fn operator_debug_redacts_credentials() {
+        let credential = "fixture-credential";
+        let op = Operator::new(
+            EtcdBuilder::default()
+                .username("alice")
+                .password(credential),
+        )
+        .unwrap();
+        assert!(!format!("{op:?}").contains(credential));
     }
 }
 
@@ -283,15 +311,10 @@ impl Service for EtcdBackend {
     async fn stat(&self, _ctx: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
         let abs_path = build_absolute_path(&self.info.root(), path);
 
-        // The default root marker is "/", but its children use the empty prefix.
-        let key = if abs_path.is_empty() {
-            "/"
-        } else {
-            abs_path.as_str()
-        };
-        match self.core.get(key).await? {
+        // First check if it's a direct key
+        match self.core.get(&abs_path).await? {
             Some(buffer) => {
-                let metadata = if key.ends_with('/') {
+                let metadata = if abs_path.ends_with('/') {
                     MetadataBuilder::dir()
                 } else {
                     MetadataBuilder::file(buffer.len() as u64)
@@ -300,7 +323,7 @@ impl Service for EtcdBackend {
             }
             None => {
                 // Check if it's a directory by looking for keys with this prefix
-                let prefix = if key.ends_with('/') {
+                let prefix = if abs_path.ends_with('/') {
                     abs_path
                 } else {
                     format!("{abs_path}/")
@@ -319,35 +342,51 @@ impl Service for EtcdBackend {
         }
     }
     fn read(&self, _ctx: &OperationContext, path: &str, op: OpRead) -> Result<Self::Reader> {
-        Ok(oio::StreamReader::new(EtcdReader::new(
-            self.clone(),
-            path,
-            op,
-        )))
+        let output: oio::StreamReader<EtcdReader> = {
+            Ok(oio::StreamReader::new(EtcdReader::new(
+                self.clone(),
+                path,
+                op,
+            )))
+        }?;
+
+        Ok(output)
     }
 
     fn write(&self, _ctx: &OperationContext, path: &str, _op: OpWrite) -> Result<Self::Writer> {
-        let abs_path = build_absolute_path(&self.info.root(), path);
-        let writer = EtcdWriter::new(self.core.clone(), abs_path);
-        Ok(writer)
+        let output: EtcdWriter = {
+            let abs_path = build_absolute_path(&self.info.root(), path);
+            let writer = EtcdWriter::new(self.core.clone(), abs_path);
+            Ok(writer)
+        }?;
+
+        Ok(output)
     }
 
     fn delete(&self, _ctx: &OperationContext) -> Result<Self::Deleter> {
-        let deleter = oio::OneShotDeleter::new(EtcdDeleter::new(
-            self.core.clone(),
-            self.info.root().to_string(),
-        ));
-        Ok(deleter)
+        let output: oio::OneShotDeleter<EtcdDeleter> = {
+            let deleter = oio::OneShotDeleter::new(EtcdDeleter::new(
+                self.core.clone(),
+                self.info.root().to_string(),
+            ));
+            Ok(deleter)
+        }?;
+
+        Ok(output)
     }
 
     fn list(&self, _ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
-        let lister = EtcdLazyLister::new(
-            self.core.clone(),
-            self.info.root().to_string(),
-            path.to_string(),
-        );
-        let lister = oio::HierarchyLister::new(lister, path, args.recursive());
-        Ok(lister)
+        let output: oio::HierarchyLister<EtcdLazyLister> = {
+            let lister = EtcdLazyLister::new(
+                self.core.clone(),
+                self.info.root().to_string(),
+                path.to_string(),
+            );
+            let lister = oio::HierarchyLister::new(lister, path, args.recursive());
+            Ok(lister)
+        }?;
+
+        Ok(output)
     }
 
     fn copy(
@@ -386,59 +425,5 @@ impl Service for EtcdBackend {
             ErrorKind::Unsupported,
             "operation is not supported",
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires an empty, isolated etcd at OPENDAL_ETCD_ENDPOINTS"]
-    async fn stat_default_root_without_simulation() -> Result<()> {
-        let endpoints = std::env::var("OPENDAL_ETCD_ENDPOINTS").unwrap();
-        let service = EtcdBuilder::default().endpoints(&endpoints).build()?;
-        let op = Operator::from_parts(OperationContext::new(), Arc::new(service));
-
-        assert_eq!(op.stat("/").await.unwrap_err().kind(), ErrorKind::NotFound);
-        op.create_dir("/").await?;
-        assert!(op.stat("/").await?.is_dir());
-        op.write("child", "value").await?;
-        op.delete("/").await?;
-        assert!(op.stat("/").await?.is_dir());
-        op.delete("child").await?;
-        Ok(())
-    }
-
-    #[test]
-    fn incomplete_client_identity_is_rejected() {
-        for ca_path in [None, Some("ca.pem")] {
-            for (cert_path, key_path) in
-                [(Some("client.pem"), None), (None, Some("client-key.pem"))]
-            {
-                let config = EtcdConfig {
-                    ca_path: ca_path.map(str::to_owned),
-                    cert_path: cert_path.map(str::to_owned),
-                    key_path: key_path.map(str::to_owned),
-                    ..Default::default()
-                };
-                let err = Operator::from_config(config).expect_err(
-                    "incomplete client identity must fail before reading certificate files",
-                );
-                assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
-            }
-        }
-    }
-
-    #[test]
-    fn operator_debug_redacts_credentials() {
-        let credential = "fixture-credential";
-        let op = Operator::new(
-            EtcdBuilder::default()
-                .username("alice")
-                .password(credential),
-        )
-        .unwrap();
-        assert!(!format!("{op:?}").contains(credential));
     }
 }

@@ -70,6 +70,29 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps
 
+      - name: Verify package
+        if: matrix.toolchain == 'stable'
+        run: |
+          set -euo pipefail
+          if find . -path ./.git -prune -o -xtype l -print -quit | grep -q .; then
+            echo "repository contains dangling symlinks" >&2
+            find . -path ./.git -prune -o -xtype l -print >&2
+            exit 1
+          fi
+          cargo package --locked
+          metadata="$(cargo metadata --no-deps --format-version 1 --locked)"
+          target_dir="$(jq -r '.target_directory' <<<"${metadata}")"
+          package="$(jq -r '.packages[0] | "\(.name)-\(.version)"' <<<"${metadata}")"
+          archive="${target_dir}/package/${package}.crate"
+          test -f "${archive}"
+          entries="$(tar -tzf "${archive}")"
+          for file in LICENSE NOTICE; do
+            if ! grep -Fqx "${package}/${file}" <<<"${entries}"; then
+              echo "package archive ${archive} is missing ${file}" >&2
+              exit 1
+            fi
+          done
+
   fixture:
     name: Etcd Fixture (${{ matrix.variant }})
     runs-on: ubuntu-latest

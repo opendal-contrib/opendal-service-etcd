@@ -13,7 +13,10 @@
 # limitations under the License.
 
 [package]
+categories = ["api-bindings", "database-implementations"]
 description = "Community-supported Etcd service implementation for Apache OpenDAL"
+documentation = "https://docs.rs/opendal-service-etcd"
+keywords = ["opendal", "etcd", "storage", "key-value"]
 name = "opendal-service-etcd"
 readme = "README.md"
 

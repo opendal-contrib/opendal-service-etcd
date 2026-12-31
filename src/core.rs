@@ -26,7 +26,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use tonic::Code;
 
-use opendal_core::raw::*;
 use opendal_core::{Buffer, Error, ErrorKind, Result};
 
 pub mod constants {

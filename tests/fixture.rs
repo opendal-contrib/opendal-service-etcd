@@ -101,8 +101,8 @@ struct RoundTrip {
     entries: Vec<(String, EntryMode)>,
     large_stat_len: u64,
     large_matches: bool,
-    trust_rejected: bool,
-    no_client_rejected: bool,
+    trust_error: Option<ErrorKind>,
+    no_client_error: Option<ErrorKind>,
     no_auth_kind: Option<ErrorKind>,
     wrong_auth_kind: Option<ErrorKind>,
 }
@@ -196,29 +196,35 @@ async fn real_service_round_trip() {
             .map(|entry| (entry.path().to_string(), entry.metadata().mode()))
             .collect::<Vec<_>>();
 
-        let mut trust_rejected = false;
+        let mut trust_error = None;
         if tls {
+            // Remove only the trust anchor so the remaining TLS and auth settings
+            // would succeed if server certificate verification were not enforced.
             let mut untrusted = config.clone();
             untrusted.remove("ca_path");
-            untrusted.remove("cert_path");
-            untrusted.remove("key_path");
-            untrusted.remove("username");
-            untrusted.remove("password");
             let untrusted_op = Operator::from_iter::<Etcd>(untrusted).unwrap();
-            trust_rejected = untrusted_op.read(&nested_file).await.is_err();
+            trust_error = untrusted_op
+                .read(&nested_file)
+                .await
+                .err()
+                .map(|err| err.kind());
         }
 
-        let mut no_client_rejected = false;
+        let mut no_client_error = None;
         let mut no_auth_kind = None;
         let mut wrong_auth_kind = None;
         if mutual_tls {
+            // Keep the trusted CA and valid credentials while dropping only the
+            // client identity, so an auth or trust failure cannot pass this check.
             let mut no_client = config.clone();
             no_client.remove("cert_path");
             no_client.remove("key_path");
-            no_client.remove("username");
-            no_client.remove("password");
             let no_client_op = Operator::from_iter::<Etcd>(no_client).unwrap();
-            no_client_rejected = no_client_op.read(&nested_file).await.is_err();
+            no_client_error = no_client_op
+                .read(&nested_file)
+                .await
+                .err()
+                .map(|err| err.kind());
 
             let mut no_auth = config.clone();
             no_auth.remove("username");
@@ -248,8 +254,8 @@ async fn real_service_round_trip() {
             entries,
             large_stat_len: large_stat.content_length(),
             large_matches,
-            trust_rejected,
-            no_client_rejected,
+            trust_error,
+            no_client_error,
             no_auth_kind,
             wrong_auth_kind,
         })
@@ -296,14 +302,34 @@ async fn real_service_round_trip() {
 
     if tls {
         assert!(
-            outcome.trust_rejected,
+            outcome.trust_error.is_some(),
             "HTTPS endpoint accepted a client without the trusted CA"
+        );
+        assert_ne!(
+            outcome.trust_error,
+            Some(ErrorKind::PermissionDenied),
+            "missing CA must fail server trust, not etcd authentication"
+        );
+        assert_ne!(
+            outcome.trust_error,
+            Some(ErrorKind::NotFound),
+            "missing CA must fail before reaching the object lookup"
         );
     }
     if mutual_tls {
         assert!(
-            outcome.no_client_rejected,
+            outcome.no_client_error.is_some(),
             "mutual TLS endpoint accepted a client without a certificate and key"
+        );
+        assert_ne!(
+            outcome.no_client_error,
+            Some(ErrorKind::PermissionDenied),
+            "missing client identity must fail TLS, not etcd authentication"
+        );
+        assert_ne!(
+            outcome.no_client_error,
+            Some(ErrorKind::NotFound),
+            "missing client identity must fail before reaching the object lookup"
         );
         assert_eq!(
             outcome.no_auth_kind,

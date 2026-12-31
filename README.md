@@ -45,6 +45,29 @@ Services that send HTTP requests also require an HTTP transport in
 - [Rust API documentation](https://docs.rs/opendal-service-etcd)
 - [Apache OpenDAL documentation](https://opendal.apache.org/docs/)
 
+## Testing
+
+Run unit and doc tests:
+
+```shell
+cargo test
+```
+
+Run the real etcd behavior tests for all four fixture modes (requires Docker
+Compose v2, OpenSSL, Python 3, and `protoc`):
+
+```shell
+./.github/services/etcd/run-tests.sh all
+```
+
+The script allocates isolated loopback ports, validates the public test-only
+TLS certificates, waits for etcd readiness, enables authentication for mutual
+TLS, and removes only its own Compose project afterward. Run a single mode with
+`standalone`, `cluster`, `server-tls`, or `mutual-tls`. See
+[`.github/services/etcd/README.md`](.github/services/etcd/README.md) and
+[`.env.example`](.env.example) for the fixture configuration and all eight
+`OPENDAL_ETCD_*` environment keys.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](https://github.com/opendal-contrib/opendal-service-etcd/blob/main/LICENSE) and [NOTICE](https://github.com/opendal-contrib/opendal-service-etcd/blob/main/NOTICE).
